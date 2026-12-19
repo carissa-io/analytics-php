@@ -1,7 +1,8 @@
 name: Release
-# Packagist versions come from git tags (composer.json has no "version"). Every push to main runs the tests,
-# then tags the next patch version (v0.1.0 first, then v0.1.1, ...). Packagist's GitHub webhook picks the tag up.
-# To ship a minor/major, push the tag yourself (e.g. v0.2.0): the next automatic tag continues from the latest one.
+# Packagist versions come from git tags (composer.json has no "version"), so the VERSION file is the source of truth.
+# Every push to main runs the tests, then tags v<VERSION>. If that tag already exists, the patch version is bumped
+# automatically (VERSION), pushed back, and tagged, so a forgotten bump costs nothing. Packagist's webhook picks the tag up.
+# To ship a minor/major, set VERSION yourself before merging.
 on:
   push:
     branches: [main]
@@ -27,19 +28,22 @@ jobs:
       - run: composer update --no-interaction --prefer-dist
       - run: vendor/bin/phpunit
 
-      - name: Tag the next patch version
+      - name: Tag v$(cat VERSION), bumping the patch version first if that tag already exists
         run: |
-          LATEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
-          if [ -z "$LATEST" ]; then
-            NEW="v0.1.0"
-          elif [ "$(git rev-list -n1 "$LATEST")" = "$(git rev-parse HEAD)" ]; then
-            echo "HEAD is already tagged $LATEST."; exit 0
-          else
-            IFS=. read -r MA MI PA <<< "${LATEST#v}"
-            NEW="v${MA}.${MI}.$((PA + 1))"
-          fi
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          BUMPED=""
+          while git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; do
+            IFS=. read -r MA MI PA <<< "$VERSION"
+            VERSION="${MA}.${MI}.$((PA + 1))"
+            BUMPED=1
+          done
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$NEW" -m "Release $NEW"
-          git push origin "$NEW"
-          echo "Tagged $NEW"
+          if [ -n "$BUMPED" ]; then
+            echo "$VERSION" > VERSION
+            git commit -am "auto-bump version to ${VERSION} [skip ci]"
+            git push
+          fi
+          git tag -a "v${VERSION}" -m "Release v${VERSION}"
+          git push origin "v${VERSION}"
+          echo "Tagged v${VERSION}"
