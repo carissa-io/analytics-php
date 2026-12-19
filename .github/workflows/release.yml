@@ -2,6 +2,8 @@ name: Release
 # Packagist versions come from git tags (composer.json has no "version"), so the VERSION file is the source of truth.
 # Every push to main runs the tests, then tags v<VERSION>. If that tag already exists, the patch version is bumped
 # automatically (VERSION), pushed back, and tagged, so a forgotten bump costs nothing. Packagist's webhook picks the tag up.
+# The org ruleset only lets changes reach main through a pull request, so the bump is opened and squash-merged as a PR
+# with SYNC_PAT (org secret; GITHUB_TOKEN cannot do it). Its subject carries [skip ci] so the merge does not run this again.
 # To ship a minor/major, set VERSION yourself before merging.
 on:
   push:
@@ -9,7 +11,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to push the tag
+  contents: write   # to push the tag and the auto-bump branch
+  pull-requests: write
 
 concurrency:
   group: release
@@ -29,21 +32,38 @@ jobs:
       - run: vendor/bin/phpunit
 
       - name: Tag v$(cat VERSION), bumping the patch version first if that tag already exists
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
         run: |
-          VERSION=$(tr -d '[:space:]' < VERSION)
-          BUMPED=""
-          while git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; do
-            IFS=. read -r MA MI PA <<< "$VERSION"
-            VERSION="${MA}.${MI}.$((PA + 1))"
-            BUMPED=1
+          CURRENT=$(tr -d '[:space:]' < VERSION)
+          NEW=$CURRENT
+          while git rev-parse -q --verify "refs/tags/v${NEW}" >/dev/null; do
+            IFS=. read -r MA MI PA <<< "$NEW"
+            NEW="${MA}.${MI}.$((PA + 1))"
           done
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          if [ -n "$BUMPED" ]; then
-            echo "$VERSION" > VERSION
-            git commit -am "auto-bump version to ${VERSION} [skip ci]"
-            git push
+          if [ "$NEW" != "$CURRENT" ]; then
+            echo "v${CURRENT} is already tagged: auto-bumped to ${NEW}."
+            echo "$NEW" > VERSION
+            [ -n "$GH_TOKEN" ] || { echo "::error title=SYNC_PAT missing::Make the org PAT available to this repo as SYNC_PAT."; exit 1; }
+            BRANCH="chore/auto-bump-version-$NEW"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git checkout -B "$BRANCH"
+            git commit -am "auto-bump version to ${NEW} [skip ci]"
+            git push --force -u origin "$BRANCH"
+            gh pr create --base main --head "$BRANCH" \
+              --title "Auto-bump version to $NEW" \
+              --body "Automated: \`$CURRENT\` was already released, so the publish workflow bumped to \`$NEW\` and released it."
+            merged=""
+            for attempt in $(seq 1 12); do
+              sleep 5
+              if gh pr merge "$BRANCH" --squash --delete-branch --subject "Auto-bump version to $NEW [skip ci]"; then merged=yes; break; fi
+            done
+            [ -n "$merged" ] || echo "::warning title=Version bump not merged::$BRANCH is left open for a human. $NEW is still released."
           fi
-          git tag -a "v${VERSION}" -m "Release v${VERSION}"
-          git push origin "v${VERSION}"
-          echo "Tagged v${VERSION}"
+          # Tag the commit that was tested (the bump merge itself is [skip ci] and carries no code change).
+          git tag -a "v${NEW}" -m "Release v${NEW}" "$GITHUB_SHA"
+          git push origin "v${NEW}"
+          echo "Tagged v${NEW}"
