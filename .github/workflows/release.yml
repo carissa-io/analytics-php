@@ -1,0 +1,45 @@
+name: Release
+# Packagist versions come from git tags (composer.json has no "version"). Every push to main runs the tests,
+# then tags the next patch version (v0.1.0 first, then v0.1.1, ...). Packagist's GitHub webhook picks the tag up.
+# To ship a minor/major, push the tag yourself (e.g. v0.2.0): the next automatic tag continues from the latest one.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to push the tag
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Pinned to match ci.yml; move back to ubuntu-latest once the full matrix runs on 26.04.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: "8.3", coverage: none }
+      - run: composer validate --strict
+      - run: composer update --no-interaction --prefer-dist
+      - run: vendor/bin/phpunit
+
+      - name: Tag the next patch version
+        run: |
+          LATEST=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$LATEST" ]; then
+            NEW="v0.1.0"
+          elif [ "$(git rev-list -n1 "$LATEST")" = "$(git rev-parse HEAD)" ]; then
+            echo "HEAD is already tagged $LATEST."; exit 0
+          else
+            IFS=. read -r MA MI PA <<< "${LATEST#v}"
+            NEW="v${MA}.${MI}.$((PA + 1))"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NEW" -m "Release $NEW"
+          git push origin "$NEW"
+          echo "Tagged $NEW"
